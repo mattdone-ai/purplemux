@@ -319,6 +319,22 @@ describe('purplemux ledger — the installed CLI against the real routes', () =>
     expect(missing.stderr).toContain('--token-file: cannot read');
   });
 
+  it('a shell with no tab issues its workspace\'s own ledger token from the host files and reads with it (the deploy acceptance\'s path)', async () => {
+    const port = orchA.PMUX_PORT;
+    await fs.mkdir(path.join(cliHome, '.purplemux'), { recursive: true });
+    await fs.writeFile(path.join(cliHome, '.purplemux', 'port'), port);
+    await fs.writeFile(path.join(cliHome, '.purplemux', 'cli-token'), (await import('@/lib/cli-token')).getCliToken());
+    const wsToken = (await import('@/lib/workspace-token')).getWorkspaceToken('ws-a');
+    await fs.writeFile(path.join(cliHome, '.purplemux', 'workspace-tokens.json'), JSON.stringify({ 'ws-a': wsToken }));
+    const reader = path.join(cliHome, 'acc-reader.json');
+    const issued = await cli(['ledger', 'token', 'issue', '-w', 'ws-a', '--producer', 'acc-reader', '--out', reader], {});
+    expect(issued.code, issued.stderr).toBe(0);
+    expect((await cli(['ledger', 'show', '-w', 'ws-a', '--type', 'seat', '--json'], {})).code).toBe(3);
+    const read = await cli(['ledger', 'show', '-w', 'ws-a', '--type', 'seat', '--json', '--token-file', reader], {});
+    expect(read.code, read.stderr).toBe(0);
+    expect(JSON.parse(read.stdout)).toMatchObject({ workspaceId: 'ws-a', items: [] });
+  });
+
   it('show, waits and experiments read and write through the routes (AC 9)', async () => {
     const now = Date.now();
     await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], orchA, JSON.stringify([

@@ -163,8 +163,12 @@ const checks = async (inst, { parseJson, within, sleep, brief, readIf }, results
     check('rotate-first-message', 'the fresh session\'s first message is "Read <path>, then continue: <resume command>" (AC 3)',
       first, `first session input ${JSON.stringify((readIf(firstSink) ?? '').slice(0, 300))}; pane ${JSON.stringify(pane)}`, JSON.stringify(firstLine));
 
-    // The seat leaves `rotating` once the first message is typed: the write follows the paste.
-    const seatItem = async () => (parseJson((await inst.cli(['ledger', 'show', '-w', wsA, '--type', 'seat', '--json'])).out)?.items ?? [])
+    // The seat leaves `rotating` once the first message is typed: the write follows the paste. The read presents the
+    // workspace's own ledger token: the host CLI credential reads no ledger items (ADR-0033 §7, amended 2026-11-28).
+    const reader = path.join(io, `ledger-reader-${nonce}.json`);
+    const issued = await inst.cli(['ledger', 'token', 'issue', '-w', wsA, '--producer', `acc10-reader-${nonce}`, '--out', reader]);
+    if (issued.rc !== 0) return fail(`ledger token issue ${brief(issued)}`);
+    const seatItem = async () => (parseJson((await inst.cli(['ledger', 'show', '-w', wsA, '--type', 'seat', '--json', '--token-file', reader])).out)?.items ?? [])
       .find((i) => i.itemKey === `seat:${wsA}:acc10-seat-${nonce}`);
     const item = (await within(10000, async () => {
       const found = await seatItem();
