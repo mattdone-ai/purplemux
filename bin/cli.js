@@ -2817,46 +2817,177 @@ const parseLedgerInput = (raw) => {
   return [value];
 };
 
-/**
- * The spool as lines. A torn last line (a crash mid-append: no newline, not JSON) is counted and
- * dropped. Any other line that is not JSON stops the drain: `bad` is its 1-based line number.
- */
-const readLedgerSpool = (file) => {
-  let text;
-  try {
-    text = fs.readFileSync(file, 'utf8');
-  } catch (err) {
-    if (err.code === 'ENOENT') return { events: [], lines: 0, bad: null };
-    throw err;
-  }
-  const lines = text.split('\n');
-  const tail = lines.pop();
-  const events = [];
-  for (let index = 0; index < lines.length; index++) {
-    if (!lines[index].trim()) continue;
-    try { events.push(JSON.parse(lines[index])); } catch { return { events, lines: lines.length + (tail ? 1 : 0), bad: index + 1 }; }
-  }
-  if (tail && tail.trim()) {
-    try { events.push(JSON.parse(tail)); } catch { /* torn by a crash mid-append */ }
-  }
-  return { events, lines: lines.length + (tail ? 1 : 0), bad: null };
+// The spool's bounds. The CLI never reads the spool whole: a spool past V8's string limit (about
+// 512 MiB) made every emit throw before it sent or spooled anything. Each PMUX_ override is a test seam, read when set.
+const ledgerBound = (name, fallback) => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
 };
-
-/** The raw lines past the first `count`: what other emits appended while this one drained. */
-const spoolLinesAfter = (file, count) => {
-  let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch (err) { if (err.code === 'ENOENT') return []; throw err; }
-  const lines = text.split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  return lines.slice(count).filter((line) => line.trim());
-};
+const LEDGER_SPOOL_CHUNK = 64 * 1024;
+// One emit reads at most this much of the spool, line by line; the rest waits for the next emit, in order.
+const ledgerSpoolWindow = () => ledgerBound('PMUX_LEDGER_SPOOL_WINDOW_BYTES', 32 * 1024 * 1024);
+// Past this many undelivered bytes, the spool's tail is set aside in a dated file (never dropped).
+const ledgerSpoolCap = () => ledgerBound('PMUX_LEDGER_SPOOL_CAP_BYTES', 256 * 1024 * 1024);
+// An emit starts no new spooled batch after this, so it ends inside its caller's own time bound and releases its
+// drain lock; it always sends at least one batch, so the spool always moves.
+const ledgerDrainBudgetMs = () => ledgerBound('PMUX_LEDGER_DRAIN_BUDGET_MS', 10_000);
 
 const toJsonLines = (events) => events.map((event) => `${JSON.stringify(event)}\n`).join('');
 
-const rewriteLedgerSpool = (file, events, appendedLines) => {
-  const text = toJsonLines(events) + appendedLines.map((line) => `${line}\n`).join('');
-  if (text) writePrivateFile(file, text);
-  else fs.rmSync(file, { force: true });
+/**
+ * The spool's lines from byte `start`, read in fixed chunks, never as one string: each with its text and the byte
+ * offset just past its newline (`end`). A last line with no newline (torn by a crash mid-append) comes with `torn`.
+ * A line longer than any event the server takes comes with `text: null` and `end` at its first byte. The reader
+ * stops after the line that reaches `start + limit`.
+ */
+function* spoolLines(fd, start, limit = Infinity) {
+  const chunk = Buffer.alloc(LEDGER_SPOOL_CHUNK);
+  let position = start;
+  let lineStart = start;
+  let carry = Buffer.alloc(0);
+  for (;;) {
+    const read = fs.readSync(fd, chunk, 0, chunk.length, position);
+    if (read === 0) break;
+    position += read;
+    const data = carry.length ? Buffer.concat([carry, chunk.subarray(0, read)]) : chunk.subarray(0, read);
+    let from = 0;
+    for (let nl = data.indexOf(10, from); nl !== -1; nl = data.indexOf(10, from)) {
+      const end = lineStart + (nl - from) + 1;
+      yield { text: data.toString('utf8', from, nl), end, torn: false };
+      lineStart = end;
+      from = nl + 1;
+      if (end - start >= limit) return;
+    }
+    carry = Buffer.from(data.subarray(from));
+    if (carry.length > 2 * LEDGER_MAX_BYTES) {
+      yield { text: null, end: lineStart, torn: false };
+      return;
+    }
+  }
+  if (carry.length) yield { text: carry.toString('utf8'), end: lineStart + carry.length, torn: true };
+}
+
+const spoolOffsetFile = (spoolFile) => spoolFile.replace(/\.jsonl$/, '.offset.json');
+
+/**
+ * The byte offset of the spool's first undelivered line. The offset file names the file it belongs to (device and
+ * inode), so an offset left by an emit killed during a compaction never applies to the compacted file: it reads 0.
+ */
+const readSpoolOffset = (spoolFile, stat) => {
+  try {
+    const saved = JSON.parse(fs.readFileSync(spoolOffsetFile(spoolFile), 'utf8'));
+    if (saved && saved.dev === stat.dev && saved.ino === stat.ino && Number.isInteger(saved.offset)
+      && saved.offset >= 0 && saved.offset <= stat.size) return saved.offset;
+  } catch { /* none yet, or not this file's */ }
+  return 0;
+};
+
+/** Each delivered spooled batch moves the offset past it at once: an emit killed mid-drain keeps what it sent. */
+const writeSpoolOffset = (spoolFile, stat, offset) =>
+  writePrivateFile(spoolOffsetFile(spoolFile), `${JSON.stringify({ dev: stat.dev, ino: stat.ino, offset })}\n`);
+
+/** Bytes `from`..`to` of `source` appended to `target` (0600), in chunks; the number of lines copied. */
+const copySpoolRange = (source, from, to, target) => {
+  const input = fs.openSync(source, 'r');
+  const output = fs.openSync(target, 'a', 0o600);
+  try {
+    const chunk = Buffer.alloc(LEDGER_SPOOL_CHUNK);
+    let lines = 0;
+    let last = 10;
+    for (let position = from; position < to;) {
+      const read = fs.readSync(input, chunk, 0, Math.min(chunk.length, to - position), position);
+      if (read === 0) break;
+      fs.writeSync(output, chunk, 0, read);
+      for (let i = 0; i < read; i++) if (chunk[i] === 10) lines++;
+      last = chunk[read - 1];
+      position += read;
+    }
+    return lines + (last === 10 ? 0 : 1);
+  } finally {
+    fs.closeSync(input);
+    fs.closeSync(output);
+  }
+};
+
+/**
+ * Past the cap, the undelivered tail of the spool, from the first line boundary at or after `start + cap`, moves to
+ * `<producer>.set-aside-<UTC stamp>.jsonl` and the spool keeps its head, in order. No event is dropped: the caller
+ * prints the count and the file. Null when the spool is under the cap.
+ */
+const setAsideOverCap = (spoolFile, start, cap) => {
+  const stat = fs.statSync(spoolFile);
+  if (stat.size - start <= cap) return null;
+  const fd = fs.openSync(spoolFile, 'r+');
+  try {
+    let cut = start;
+    for (const line of spoolLines(fd, start, cap)) cut = line.end;
+    if (cut >= stat.size) return null;
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    let file = spoolFile.replace(/\.jsonl$/, `.set-aside-${stamp}.jsonl`);
+    if (fs.existsSync(file)) file = file.replace(/\.jsonl$/, `-${process.pid}.jsonl`);
+    const events = copySpoolRange(spoolFile, cut, stat.size, file);
+    fs.ftruncateSync(fd, cut);
+    return { file, events, bytes: stat.size - cut };
+  } finally {
+    fs.closeSync(fd);
+  }
+};
+
+/**
+ * At most `limit` bytes of the spool's events from `start`, line by line: each event with the byte offset past its
+ * line. A torn last line is skipped (its bytes count as read). Any other line that is not JSON stops the drain: `bad`
+ * is its 1-based line from `start` and its byte offset. `eof` says the window reached the end of the file.
+ */
+const readSpoolWindow = (spoolFile, start, limit) => {
+  const fd = fs.openSync(spoolFile, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const entries = [];
+    let end = start;
+    let line = 0;
+    for (const got of spoolLines(fd, start, limit)) {
+      line += 1;
+      if (got.text === null) return { entries, end, bad: { line, offset: got.end }, eof: false };
+      if (got.text.trim()) {
+        try {
+          entries.push({ event: JSON.parse(got.text), spooled: true, end: got.end });
+        } catch {
+          if (!got.torn) return { entries, end, bad: { line, offset: end }, eof: false };
+        }
+      }
+      end = got.end;
+    }
+    return { entries, end, bad: null, eof: end >= size };
+  } finally {
+    fs.closeSync(fd);
+  }
+};
+
+/**
+ * After a drain the spool keeps only its bytes past `offset`: what is still undelivered and what other emits appended
+ * meanwhile, copied in chunks to a temp file that is renamed over it; with nothing left the file goes. The offset file
+ * goes with it. With `onlyWhenHalf`, a spool still mostly undelivered is left as it is (the offset already holds).
+ */
+const compactSpool = (spoolFile, offset, onlyWhenHalf = false) => {
+  let size;
+  try {
+    size = fs.statSync(spoolFile).size;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    fs.rmSync(spoolOffsetFile(spoolFile), { force: true });
+    return;
+  }
+  if (offset >= size) {
+    fs.rmSync(spoolFile, { force: true });
+    fs.rmSync(spoolOffsetFile(spoolFile), { force: true });
+    return;
+  }
+  if (offset === 0 || (onlyWhenHalf && offset < size / 2)) return;
+  const tmp = `${spoolFile}.tmp-${process.pid}`;
+  fs.rmSync(tmp, { force: true });
+  copySpoolRange(spoolFile, offset, size, tmp);
+  fs.renameSync(tmp, spoolFile);
+  fs.rmSync(spoolOffsetFile(spoolFile), { force: true });
 };
 
 /**
@@ -2896,8 +3027,11 @@ const withSpoolFile = async (spoolFile, fn) => {
   }
 };
 
-/** Append under the file lock; a torn last line is closed first, so it never swallows the new line. */
-const appendLedgerSpool = (spoolFile, events) => withSpoolFile(spoolFile, () => {
+/**
+ * Append under the file lock; a torn last line is closed first, so it never swallows the new line. A spool whose last
+ * byte cannot be read gets a newline first (a blank line, which a drain skips), so fresh events are never lost to it.
+ */
+const appendLedgerSpoolNow = (spoolFile, events) => {
   let prefix = '';
   try {
     const size = fs.statSync(spoolFile).size;
@@ -2908,10 +3042,12 @@ const appendLedgerSpool = (spoolFile, events) => withSpoolFile(spoolFile, () => 
       if (last.toString() !== '\n') prefix = '\n';
     }
   } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
+    if (err.code !== 'ENOENT') prefix = '\n';
   }
-  fs.appendFileSync(spoolFile, prefix + toJsonLines(events), { mode: 0o600 });
-});
+  if (events.length) fs.appendFileSync(spoolFile, prefix + toJsonLines(events), { mode: 0o600 });
+};
+
+const appendLedgerSpool = (spoolFile, events) => withSpoolFile(spoolFile, () => appendLedgerSpoolNow(spoolFile, events));
 
 /** The leading entries of `rest` that fit one batch; a batch never mixes spooled and new events. */
 const nextLedgerBatch = (rest) => {
@@ -2981,24 +3117,90 @@ const cmdLedgerEmit = async (rest) => {
   }
   let refusedNew = null;
   try {
-    const spool = await withSpoolFile(spoolFile, () => readLedgerSpool(spoolFile));
-    if (spool.bad !== null) {
+    // Under the file lock: the offset of the first undelivered line, the cap, then one bounded window, line by line.
+    let window;
+    let stat;
+    try {
+      window = await withSpoolFile(spoolFile, () => {
+        try {
+          stat = fs.statSync(spoolFile);
+        } catch (err) {
+          if (err.code === 'ENOENT') return { entries: [], end: 0, bad: null, eof: true, start: 0, setAside: null };
+          throw err;
+        }
+        const start = readSpoolOffset(spoolFile, stat);
+        const setAside = setAsideOverCap(spoolFile, start, ledgerSpoolCap());
+        if (setAside) stat = fs.statSync(spoolFile);
+        return { ...readSpoolWindow(spoolFile, start, ledgerSpoolWindow()), start, setAside };
+      });
+    } catch (err) {
+      // Never lose the fresh events to a spool that cannot be read: they are appended, and the next emit tries again.
       await appendLedgerSpool(spoolFile, fresh);
-      process.stderr.write(`warning: ${spoolFile} line ${spool.bad} is not JSON; nothing was drained and ${fresh.length} events were appended. `
-        + 'Fix or remove that line; the next emit drains the spool\n');
+      process.stderr.write(`warning: cannot read ${spoolFile} (${err.code || err.message}); nothing was drained and ${fresh.length} events were appended\n`);
       return;
     }
-    let pending = [...spool.events.map((event) => ({ event, spooled: true })), ...fresh.map((event) => ({ event, spooled: false }))];
+    if (window.setAside) {
+      process.stderr.write(`warning: set aside ${window.setAside.events} spooled events (${window.setAside.bytes} bytes) past the spool cap of `
+        + `${ledgerSpoolCap()} bytes to ${window.setAside.file}; they are kept there, not sent\n`);
+    }
+    if (window.bad !== null) {
+      await appendLedgerSpool(spoolFile, fresh);
+      process.stderr.write(`warning: ${spoolFile} line ${window.bad.line} is not JSON; nothing was drained and ${fresh.length} events were appended. `
+        + `Fix or remove that line (at byte ${window.bad.offset}); the next emit drains the spool\n`);
+      return;
+    }
+    let offset = window.start;
+    // The window's events go first, in order; the fresh events follow only once the spool is drained to its end.
+    let pending = [...window.entries, ...fresh.map((event) => ({ event, spooled: false }))];
     const totals = { accepted: 0, duplicates: 0, drained: 0, rejected: 0 };
+    const deadline = Date.now() + ledgerDrainBudgetMs();
+    let sent = 0;
+    // The offset passes a spooled event once it and every spooled event before it are resolved (delivered, or refused
+    // and kept in rejected.jsonl), and passes the window's end, torn or blank lines included, once all of them are.
+    const resolved = new Set();
+    let through = 0;
+    const commit = async (entries) => {
+      for (const entry of entries) if (entry.spooled) resolved.add(entry);
+      while (through < window.entries.length && resolved.has(window.entries[through])) through += 1;
+      const next = through === window.entries.length ? window.end : (through ? window.entries[through - 1].end : window.start);
+      if (next > offset && stat) {
+        offset = next;
+        await withSpoolFile(spoolFile, () => writeSpoolOffset(spoolFile, stat, offset));
+      }
+    };
+    // What a stopped drain leaves: the spooled events stay behind the offset, the fresh ones are appended after them.
+    const stop = async (why) => {
+      const left = pending.filter((entry) => entry.spooled).length;
+      const appended = pending.filter((entry) => !entry.spooled).map((entry) => entry.event);
+      await withSpoolFile(spoolFile, () => {
+        appendLedgerSpoolNow(spoolFile, appended);
+        compactSpool(spoolFile, offset, true);
+      });
+      process.stderr.write(`warning: spooled ${left + appended.length} events to ${spoolFile} (${why}); the next emit sends them first\n`);
+      return { left, appended: appended.length };
+    };
     while (pending.length) {
       drain.touch();
       const batch = nextLedgerBatch(pending);
+      if (batch[0].spooled && sent > 0 && Date.now() > deadline) {
+        await stop(`this emit's drain budget of ${ledgerDrainBudgetMs()} ms ran out`);
+        process.stdout.write(`ok accepted=${totals.accepted} duplicates=${totals.duplicates} drained=${totals.drained}${totals.rejected ? ` rejected=${totals.rejected}` : ''}\n`);
+        return;
+      }
+      if (!batch[0].spooled && !window.eof) {
+        // The window ended before the spool did: older spooled events wait beyond it, so the fresh ones queue after them.
+        await stop(`the spool holds more than this emit's window of ${ledgerSpoolWindow()} bytes`);
+        process.stdout.write(`ok accepted=${totals.accepted} duplicates=${totals.duplicates} drained=${totals.drained}${totals.rejected ? ` rejected=${totals.rejected}` : ''}\n`);
+        return;
+      }
       const result = await postLedgerBatch(wsId, credential.token, batch.map((entry) => entry.event));
+      sent += 1;
       if (result.delivered) {
         totals.accepted += result.body.accepted;
         totals.duplicates += result.body.duplicates;
         if (batch[0].spooled) totals.drained += batch.length;
         pending = pending.slice(batch.length);
+        await commit(batch);
         continue;
       }
       if (result.refused) {
@@ -3010,13 +3212,13 @@ const cmdLedgerEmit = async (rest) => {
         if (refused.some((entry) => !entry.spooled)) refusedNew = result;
         totals.rejected += refused.length;
         pending = pending.filter((entry) => !refused.includes(entry));
+        await commit(refused);
         continue;
       }
-      await withSpoolFile(spoolFile, () => rewriteLedgerSpool(spoolFile, pending.map((entry) => entry.event), spoolLinesAfter(spoolFile, spool.lines)));
-      process.stderr.write(`warning: spooled ${pending.length} events to ${spoolFile} (${result.reason}); the next emit sends them first\n`);
+      await stop(result.reason);
       return;
     }
-    await withSpoolFile(spoolFile, () => rewriteLedgerSpool(spoolFile, [], spoolLinesAfter(spoolFile, spool.lines)));
+    await withSpoolFile(spoolFile, () => compactSpool(spoolFile, offset));
     process.stdout.write(`ok accepted=${totals.accepted} duplicates=${totals.duplicates} drained=${totals.drained}${totals.rejected ? ` rejected=${totals.rejected}` : ''}\n`);
   } finally {
     drain.release();

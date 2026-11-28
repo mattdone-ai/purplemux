@@ -66,7 +66,7 @@ File permissions are `0600` for anything containing a secret (config, tokens, la
 │                            #   reshape-question.json (MC item ids), results/reshape-question{,.judge}.json (0600)
 ├── ledger-tokens.json       # SHA-256 of each ledger producer token: scope ledger:emit on one workspace (ADR-0033; 0600)
 ├── ledger-tokens/           # producer token files the CLI writes: {wsId}/{producer}.json (0700 dir, 0600 files)
-├── ledger-spool/            # events `ledger emit` could not deliver: {producer}.jsonl, {producer}.rejected.jsonl, lock dirs (0700)
+├── ledger-spool/            # events `ledger emit` could not deliver: {producer}.jsonl, .offset.json, .rejected.jsonl, .set-aside-*.jsonl, lock dirs (0700)
 ├── audit/
 │   └── coordination.jsonl   # coordination audit lines: leases, notes, grants, deploys, restarts (0600; rotated at 10 MiB, 3 kept)
 ├── session-stats/           # per-session statusline usage {sessionId}.json (0600)
@@ -367,7 +367,10 @@ issuedAt }] }`; the token itself is never stored. Issuing a producer again repla
 to `ledger-tokens/{wsId}/{producer}.json` (or `--out`) and spools undelivered events per producer in `ledger-spool/`;
 the next `ledger emit` sends the spool first, and an event the server refuses moves alone to
 `{producer}.rejected.jsonl`. `{producer}.drain.lock/` (one drainer, refreshed every batch, stale after 60 s) and
-`{producer}.jsonl.lock/` (every change to the spool file, stale after 10 s) are lock directories.
+`{producer}.jsonl.lock/` (every change to the spool file, stale after 10 s) are lock directories. The drain reads the spool line by line, at most 32 MiB an emit, and never whole; `{producer}.offset.json`
+(0600: device, inode and byte offset) moves past each delivered batch at once, so an emit killed mid-drain keeps what it
+sent, and an emit starts no new spooled batch after 10 s. Past 256 MiB undelivered, the spool's tail moves to
+`{producer}.set-aside-<UTC stamp>.jsonl` (0600) with a count line on stderr; it is kept there, not sent.
 
 ### `curator/` — `src/lib/curator-store.ts`
 

@@ -1747,7 +1747,12 @@ POST /api/cli/workspaces/<workspaceId>/ledger/events   (purplemux ledger emit -w
   (400, 413, 403 ledger-type-reserved, 409 ledger-event-conflict) moves alone to
   <producer>.rejected.jsonl and the rest of its batch is sent again, in order; a refused new event
   sets the exit code after the rest is delivered. A spool line that is not JSON stops the drain
-  (the file is kept, the line number printed); a torn last line from a crash is dropped. Prints
+  (the file is kept, the line number printed); a torn last line from a crash is dropped. The spool
+  is read line by line, at most 32 MiB an emit, never whole: <producer>.offset.json moves past each
+  delivered batch at once, so an emit killed mid-drain keeps what it sent, and no new spooled batch
+  starts after 10 s (the rest waits, in order, with the new events behind it). Past 256 MiB
+  undelivered, the spool's tail moves to <producer>.set-aside-<UTC stamp>.jsonl with a count line;
+  it is kept there, not sent. A spool it cannot read gets the new events appended. Prints
   ok accepted=<n> duplicates=<n> drained=<n>[ rejected=<n>].
 
   Example, from a gate wrapper:

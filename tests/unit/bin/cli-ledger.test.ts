@@ -276,6 +276,131 @@ describe('purplemux ledger — the installed CLI against the real routes', () =>
     expect(storedEventIds()).toEqual(['s1', 'a1', 'b1', 'c1']);
   }, 20_000);
 
+  // The spool never drained after a good send: a producer that runs each emit under a time bound killed any drain
+  // longer than it, and the drain committed only at its end, so every delivered line stayed and was sent again, and the
+  // killed emit's drain lock sent the next emit down the append-only path. Each delivered batch now moves an offset at once.
+  const spooled = (prefix: string, count: number, at: number) =>
+    Array.from({ length: count }, (_, i) => `${JSON.stringify(event(`${prefix}${String(i).padStart(4, '0')}`, at + i, { item_key: `range:a:${String(i).padStart(12, '0')}` }))}\n`).join('');
+  const spoolIds = async () => (await fs.readFile(spoolFile(), 'utf-8')).split('\n').filter((line) => line.trim()).map((line) => JSON.parse(line).event_id);
+  const offsetFile = () => path.join(path.dirname(spoolFile()), 'v2.offset.json');
+
+  it('a delivered spooled batch leaves the spool at once: an emit killed mid-drain keeps what it sent', async () => {
+    const now = Date.now() - 10 * MIN;
+    await writeSpool(spooled('k', 600, now));
+    const { default: events } = await import('@/pages/api/cli/workspaces/[workspaceId]/ledger/events');
+    let calls = 0;
+    let firstDone: () => void = () => {};
+    const delivered = new Promise<void>((resolve) => { firstDone = resolve; });
+    const hangs = await serveLeaseRoutes({
+      '/api/cli/workspaces/ws-a/ledger/events': async (req, res) => {
+        calls += 1;
+        if (calls > 1) return new Promise(() => {}); // the second batch never answers: the caller's bound kills the emit
+        req.query = { ...req.query, workspaceId: 'ws-a' };
+        await events(req, res);
+        setTimeout(firstDone, 300);
+        return undefined;
+      },
+    });
+    try {
+      const child = execFile(process.execPath, [ENTRY, 'ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile],
+        { env: { NODE_ENV: 'test', PATH: process.env.PATH ?? '', HOME: cliHome, NO_UPDATE_NOTIFIER: '1', PMUX_PORT: String(hangs.port) } });
+      child.stdin?.end(JSON.stringify(event('f1', now + 700, { kind: 'clear', wait_reason: null })));
+      await delivered;
+      child.kill('SIGKILL');
+      await new Promise((resolve) => child.on('exit', resolve));
+    } finally {
+      await hangs.close();
+    }
+    expect(storedEventIds()).toHaveLength(500);
+    expect(JSON.parse(await fs.readFile(offsetFile(), 'utf-8')).offset).toBeGreaterThan(0);
+    await fs.rm(path.join(path.dirname(spoolFile()), 'v2.drain.lock'), { recursive: true, force: true }); // the killed emit's lock, as if stale
+    const next = await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], orchA, JSON.stringify(event('f2', now + 800, { kind: 'clear', wait_reason: null })));
+    expect(next.code, next.stderr).toBe(0);
+    expect(next.stdout).toBe('ok accepted=101 duplicates=0 drained=100\n');
+    const ids = storedEventIds();
+    expect(ids).toHaveLength(601);
+    expect(ids.slice(0, 600)).toEqual(Array.from({ length: 600 }, (_, i) => `k${String(i).padStart(4, '0')}`));
+    expect(ids[600]).toBe('f2');
+    await expect(fs.access(spoolFile())).rejects.toThrow();
+    await expect(fs.access(offsetFile())).rejects.toThrow();
+  }, 30_000);
+
+  it('an emit stops starting spooled batches after its budget: the sent batch leaves, the rest and the fresh events wait in order', async () => {
+    const now = Date.now() - 10 * MIN;
+    await writeSpool(spooled('b', 600, now));
+    const budget = { ...orchA, PMUX_LEDGER_DRAIN_BUDGET_MS: '1' };
+    const first = await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], budget, JSON.stringify(event('f1', now + 700, { kind: 'clear', wait_reason: null })));
+    expect(first.code, first.stderr).toBe(0);
+    expect(first.stdout).toBe('ok accepted=500 duplicates=0 drained=500\n');
+    expect(first.stderr).toContain('spooled 101 events');
+    expect(first.stderr).toContain('drain budget of 1 ms ran out');
+    const left = await spoolIds();
+    expect(left).toHaveLength(101);
+    expect(left[0]).toBe('b0500');
+    expect(left[100]).toBe('f1');
+    const second = await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], orchA, JSON.stringify(event('f2', now + 800, { kind: 'clear', wait_reason: null })));
+    expect(second.stdout).toBe('ok accepted=102 duplicates=0 drained=101\n');
+    expect(storedEventIds().slice(-3)).toEqual(['b0599', 'f1', 'f2']);
+    await expect(fs.access(spoolFile())).rejects.toThrow();
+  }, 30_000);
+
+  it('past the cap, the tail of the spool is set aside in a dated file with a count line; nothing is dropped', async () => {
+    const now = Date.now() - 10 * MIN;
+    const text = spooled('c', 40, now);
+    await writeSpool(text);
+    const cap = String(Buffer.byteLength(text.split('\n').slice(0, 10).join('\n')) + 1); // ten lines fit, at the line's edge
+    const capped = await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], { ...orchA, PMUX_LEDGER_SPOOL_CAP_BYTES: cap },
+      JSON.stringify(event('f1', now + 100, { kind: 'clear', wait_reason: null })));
+    expect(capped.code, capped.stderr).toBe(0);
+    expect(capped.stderr).toMatch(/set aside 30 spooled events \(\d+ bytes\) past the spool cap of \d+ bytes to .*v2\.set-aside-\d{8}T\d{6}Z\.jsonl/);
+    expect(capped.stdout).toBe('ok accepted=11 duplicates=0 drained=10\n');
+    const dir = path.dirname(spoolFile());
+    const asideName = (await fs.readdir(dir)).find((name) => name.startsWith('v2.set-aside-'));
+    expect(asideName).toBeDefined();
+    const aside = (await fs.readFile(path.join(dir, asideName!), 'utf-8')).trim().split('\n').map((line) => JSON.parse(line).event_id);
+    expect(statSync(path.join(dir, asideName!)).mode & 0o777).toBe(0o600);
+    expect([...storedEventIds().slice(0, 10), ...aside]).toEqual(Array.from({ length: 40 }, (_, i) => `c${String(i).padStart(4, '0')}`));
+    await expect(fs.access(spoolFile())).rejects.toThrow();
+  });
+
+  it('a spool longer than one window drains over several emits, in order; the fresh events queue after it', async () => {
+    const now = Date.now() - 10 * MIN;
+    const text = spooled('w', 30, now);
+    await writeSpool(text);
+    const window = { ...orchA, PMUX_LEDGER_SPOOL_WINDOW_BYTES: String(Math.ceil(Buffer.byteLength(text) / 3)) };
+    const runs: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const done = await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], window,
+        JSON.stringify(event(`f${i}`, now + 100 + i, { kind: 'clear', wait_reason: null })));
+      expect(done.code, done.stderr).toBe(0);
+      runs.push(done.stdout);
+    }
+    expect(runs.slice(0, 3).every((out) => /^ok accepted=\d+ duplicates=0 drained=\d+\n$/.test(out))).toBe(true);
+    const drained = runs.map((out) => Number(/drained=(\d+)/.exec(out)?.[1] ?? -1));
+    expect(drained[0]).toBeGreaterThan(0);
+    expect(drained[0]).toBeLessThan(30); // one window, not the whole spool
+    expect(drained.reduce((a, b) => a + b, 0)).toBe(33); // the 30 spooled, and f0-f2, which waited behind them in the spool
+    const ids = storedEventIds();
+    expect(ids.filter((id) => id.startsWith('w'))).toEqual(Array.from({ length: 30 }, (_, i) => `w${String(i).padStart(4, '0')}`));
+    expect(ids.indexOf('w0029')).toBeLessThan(ids.indexOf('f0'));
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.filter((id) => id.startsWith('f')).sort()).toEqual(['f0', 'f1', 'f2', 'f3']);
+  }, 30_000);
+
+  it.skipIf(process.getuid?.() === 0)('a spool that cannot be read never loses the fresh events: they are appended, and a later emit drains both', async () => {
+    const now = Date.now() - 10 * MIN;
+    await writeSpool(spooled('u', 3, now));
+    await fs.chmod(spoolFile(), 0o200);
+    const blocked = await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], orchA, JSON.stringify(event('f1', now + 10, { kind: 'clear', wait_reason: null })));
+    expect(blocked.code, blocked.stderr).toBe(0);
+    expect(blocked.stderr).toContain('cannot read');
+    expect(blocked.stderr).toContain('nothing was drained and 1 events were appended');
+    await fs.chmod(spoolFile(), 0o600);
+    const later = await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], orchA, JSON.stringify(event('f2', now + 20, { kind: 'clear', wait_reason: null })));
+    expect(later.stdout).toBe('ok accepted=5 duplicates=0 drained=4\n');
+    expect(storedEventIds()).toEqual(['u0000', 'u0001', 'u0002', 'f1', 'f2']);
+  });
+
   it('emit refuses a token file for another workspace before it sends', async () => {
     const wrong = await cli(['ledger', 'emit', '-w', 'ws-b', '--token-file', tokenFile], orchA, JSON.stringify(event('x', Date.now())));
     expect(wrong.code).toBe(2);
