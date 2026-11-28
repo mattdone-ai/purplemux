@@ -2966,7 +2966,10 @@ const readSpoolWindow = (spoolFile, start, limit) => {
 /**
  * After a drain the spool keeps only its bytes past `offset`: what is still undelivered and what other emits appended
  * meanwhile, copied in chunks to a temp file that is renamed over it; with nothing left the file goes. The offset file
- * goes with it. With `onlyWhenHalf`, a spool still mostly undelivered is left as it is (the offset already holds).
+ * goes FIRST, before the spool changes: an emit killed between the two then leaves the old spool with no offset, which
+ * the next emit sends again from its head (duplicates the server counts), never an offset that a new spool on a
+ * reused inode would honour (a skipped head, lost events). With `onlyWhenHalf`, a spool still mostly undelivered is
+ * left as it is (the offset already holds).
  */
 const compactSpool = (spoolFile, offset, onlyWhenHalf = false) => {
   let size;
@@ -2978,16 +2981,16 @@ const compactSpool = (spoolFile, offset, onlyWhenHalf = false) => {
     return;
   }
   if (offset >= size) {
-    fs.rmSync(spoolFile, { force: true });
     fs.rmSync(spoolOffsetFile(spoolFile), { force: true });
+    fs.rmSync(spoolFile, { force: true });
     return;
   }
   if (offset === 0 || (onlyWhenHalf && offset < size / 2)) return;
   const tmp = `${spoolFile}.tmp-${process.pid}`;
   fs.rmSync(tmp, { force: true });
   copySpoolRange(spoolFile, offset, size, tmp);
-  fs.renameSync(tmp, spoolFile);
   fs.rmSync(spoolOffsetFile(spoolFile), { force: true });
+  fs.renameSync(tmp, spoolFile);
 };
 
 /**
@@ -3145,7 +3148,7 @@ const cmdLedgerEmit = async (rest) => {
     }
     if (window.bad !== null) {
       await appendLedgerSpool(spoolFile, fresh);
-      process.stderr.write(`warning: ${spoolFile} line ${window.bad.line} is not JSON; nothing was drained and ${fresh.length} events were appended. `
+      process.stderr.write(`warning: ${spoolFile} line ${window.bad.line}${window.start ? ` after offset ${window.start}` : ''} is not JSON; nothing was drained and ${fresh.length} events were appended. `
         + `Fix or remove that line (at byte ${window.bad.offset}); the next emit drains the spool\n`);
       return;
     }

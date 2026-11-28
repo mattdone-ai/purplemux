@@ -387,6 +387,17 @@ describe('purplemux ledger — the installed CLI against the real routes', () =>
     expect(ids.filter((id) => id.startsWith('f')).sort()).toEqual(['f0', 'f1', 'f2', 'f3']);
   }, 30_000);
 
+  it('a bad line past a saved offset is named by its line after that offset', async () => {
+    const now = Date.now() - 10 * MIN;
+    const first = `${JSON.stringify(event('o1', now))}\n`;
+    await writeSpool(`${first}${JSON.stringify(event('o2', now + 1))}\nnot json\n`);
+    const stat = statSync(spoolFile());
+    await fs.writeFile(offsetFile(), JSON.stringify({ dev: stat.dev, ino: stat.ino, offset: Buffer.byteLength(first) }));
+    const stopped = await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], orchA, JSON.stringify(event('n1', now + 2)));
+    expect(stopped.code).toBe(0);
+    expect(stopped.stderr).toContain(`line 2 after offset ${Buffer.byteLength(first)} is not JSON; nothing was drained and 1 events were appended`);
+  });
+
   it.skipIf(process.getuid?.() === 0)('a spool that cannot be read never loses the fresh events: they are appended, and a later emit drains both', async () => {
     const now = Date.now() - 10 * MIN;
     await writeSpool(spooled('u', 3, now));
