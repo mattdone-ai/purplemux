@@ -97,7 +97,7 @@ Option 3.
    with the single scope `ledger:emit` on that workspace and writes it to a 0600 file. The server keeps a SHA-256 in
    `~/.purplemux/ledger-tokens.json`; issuing a producer again rotates its token. The token is not a CLI token:
    `resolveCliScope` never matches it, so every other route answers 401 or 403 (proved by a test that enumerates every
-   `/api/cli` route file). The events route takes only a ledger token of its own workspace. The producer name comes
+   `/api/cli` route file), except the reads of its own workspace's ledger (§7, amended 2026-11-28). The events route takes only a ledger token of its own workspace. The producer name comes
    from the token and must be a file-name slug, because it names the spool file. The server's own producer name,
    `purplemux` (and any `purplemux:` name), is reserved: a token under it could pre-claim the event ids of the
    server's experiment events.
@@ -117,6 +117,16 @@ Option 3.
    clipped to the window (summed ms), p50 and p90 (nearest rank) of the waits that ended inside it, and open WIP
    (items waiting now whose wait began before `until`, with their elapsed wait clipped to the window, reported apart
    from the sum); `GET .../ledger/experiments`. CLI: `ledger show`, `ledger waits`, `ledger experiment open|close|list|extend`.
+   *Amended 2026-11-28 (an owner decision on a measured scope gap):* a ledger token also reads its own workspace's
+   items, waits and experiments, and no other workspace's (403, naming the workspace it reads). `ledger show`,
+   `ledger waits` and `ledger experiment list` take `--token-file`, and then present that token and nothing else, so a
+   producer reads with its own identity. The host's global CLI credential no longer reads a workspace's items or
+   waits: 403 `forbidden`, `rule: ledger-read-scoped`, with the read refusal a tab outside the workspace gets, then the
+   way to read. Without it, a shell that carries no tab variables (an ssh command, a child that dropped them) falls
+   back to `~/.purplemux/cli-token` and reads a workspace that its own tab may not. The experiments list keeps the
+   host credential's read, because an unattended reader with no tab uses it today. Like the rest of ADR-0021's
+   boundary, this is harness policy, not Unix-account or credential-file isolation: a caller that reads the host's
+   token files can still present another workspace's token.
 8. **Experiments** (ADR-HFL-03 point 3): the server assigns `EXP-<n>`, opens the item `experiment:EXP-<n>`, and holds
    one active experiment per stage and at most two in all (409 `ledger-experiment-cap`). A close takes a verdict, keep
    or revert, and evidence, and closes the item.

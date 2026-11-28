@@ -1685,7 +1685,8 @@ POST /api/cli/workspaces/<workspaceId>/ledger/tokens   (purplemux ledger token i
   "token", "issuedAt" }. Issuing a producer again rotates its token. The server's own producer
   name, purplemux (and purplemux:*), is reserved: 400 ledger-token-invalid. The CLI writes the response
   to a 0600 file (default ~/.purplemux/ledger-tokens/WS/NAME.json). The server keeps only a SHA-256
-  of the token. A ledger:emit token is not a CLI token: every other route answers it 401 or 403.
+  of the token. A ledger:emit token is not a CLI token: every other route answers it 401 or 403,
+  except the reads of its own workspace's items, waits and experiments (below).
   An unsafe name: 400 ledger-token-invalid (exit 2).
 
 POST /api/cli/workspaces/<workspaceId>/ledger/events   (purplemux ledger emit -w WS --token-file F [--json @FILE|@-|JSON])
@@ -1758,15 +1759,18 @@ POST /api/cli/workspaces/<workspaceId>/ledger/events   (purplemux ledger emit -w
     ok accepted=1 duplicates=0 drained=0
 
 GET /api/cli/workspaces/<workspaceId>/ledger/items[?open=1&type=<item_type>&holder=<h>&limit=1..2000]
-                                                       (purplemux ledger show -w WS [--open] [--type T] [--holder H] [--json])
-  Read scope: the own token, a peer, a grant, the admin token. Response: { "workspaceId", "now",
+                                                       (purplemux ledger show -w WS [--open] [--type T] [--holder H] [--json] [--token-file F])
+  Read scope: the own token, a peer, a grant, or this workspace's ledger token (--token-file F: the CLI
+  presents that token and nothing else; a ledger token of another workspace gets 403 forbidden). The
+  admin (host CLI) token gets 403 forbidden, rule ledger-read-scoped (exit 3): the read refusal a tab
+  outside the workspace gets, then the way to read. Response: { "workspaceId", "now",
   "items": [{ "workspaceId", "itemKey", "itemType", "openedAt", "closedAt" | null, "state" | null,
   "stateSince" | null, "waitReason" | null, "waitSince" | null, "holder" | null, "clearInput" | null,
   "parentKey" | null, "attrs", "lastEventAt", "lastSeq" }], "truncated" }, oldest first, at most
   limit (500 by default). waitReason reads unknown for a silent open item (see above).
 
 GET /api/cli/workspaces/<workspaceId>/ledger/waits[?since=&until=&by=reason|holder|type|stage&type=<item_type>]
-                                                       (purplemux ledger waits -w WS [--since T] [--until T] [--by B] [--type T] [--json])
+                                                       (purplemux ledger waits -w WS [--since T] [--until T] [--by B] [--type T] [--json] [--token-file F])
   Read scope as items. since and until are Unix ms or ISO-8601; until defaults to now, since to 7
   days before until. since older than the 92-day retention limit is refused (400
   ledger-query-invalid): deleted waits must not read as no waiting. by defaults to reason; stage is build-review, land, deploy,
@@ -1780,7 +1784,8 @@ GET /api/cli/workspaces/<workspaceId>/ledger/waits[?since=&until=&by=reason|hold
   Rows are sorted by waitedMs + openWaitedMs, largest first. 400 ledger-query-invalid (exit 2)
   names a bad since, until, by or type.
 
-GET  /api/cli/workspaces/<workspaceId>/ledger/experiments   (purplemux ledger experiment list -w WS [--json])
+GET  /api/cli/workspaces/<workspaceId>/ledger/experiments   (purplemux ledger experiment list -w WS [--json] [--token-file F])
+  Read scope as items, and the admin token as well.
 POST /api/cli/workspaces/<workspaceId>/ledger/experiments   (purplemux ledger experiment open -w WS --json @FILE)
 POST /api/cli/workspaces/<workspaceId>/ledger/experiments/<id>
                                                        (purplemux ledger experiment close -w WS EXP-n --verdict keep|revert --evidence TEXT)
