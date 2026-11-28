@@ -134,9 +134,12 @@ describe('ledger routes', () => {
       expect((await call('events', 'POST', 'ws-a', null, { body })).status).toBe(401);
     });
 
-    it('a ledger token reads nothing: the read and mutation routes refuse it', async () => {
+    it('a ledger token reads only its own workspace\'s items, waits and experiments; every mutation refuses it', async () => {
       for (const route of ['items', 'waits', 'experiments']) {
-        expect((await call(route, 'GET', 'ws-a', producerA)).status, route).toBe(403);
+        expect((await call(route, 'GET', 'ws-a', producerA)).status, route).toBe(200);
+        const foreign = await call(route, 'GET', 'ws-b', producerA);
+        expect(foreign, route).toMatchObject({ status: 403, body: { code: 'forbidden', error: 'This ledger token reads workspace ws-a only' } });
+        expect((await call(route, 'GET', 'ws-a', 'pmlg_forged')).status, route).toBe(403);
       }
       expect((await call('experiments', 'POST', 'ws-a', producerA, { body: {} })).status).toBe(403);
       expect((await call('experiment', 'POST', 'ws-a', producerA, { query: { id: 'EXP-1' }, body: {} })).status).toBe(403);
@@ -250,7 +253,18 @@ describe('ledger routes', () => {
       expect(open.body.items).toEqual([expect.objectContaining({ itemKey: 'gate:t:1', waitReason: 'gate-slot', holder: 'host-1' })]);
       expect((await call('items', 'GET', 'ws-a', tabA, { query: { type: 'story' } })).body).toMatchObject({ code: 'ledger-query-invalid', field: 'type' });
       expect((await call('items', 'GET', 'ws-a', tabB)).status).toBe(403);
-      expect((await call('items', 'GET', 'ws-a', admin)).status).toBe(200);
+    });
+
+    it('the host CLI credential reads no workspace\'s items or waits: the same scope refusal a foreign tab gets', async () => {
+      const tabRefusal = (await call('items', 'GET', 'ws-a', tabB)).body.error as string;
+      expect(tabRefusal).toBe('Workspace read access is out of scope. Use coordinator notes or local human controls.');
+      for (const route of ['items', 'waits']) {
+        const refused = await call(route, 'GET', 'ws-a', admin);
+        expect(refused, route).toMatchObject({ status: 403, body: { code: 'forbidden', rule: 'ledger-read-scoped' } });
+        expect((refused.body.error as string).startsWith(tabRefusal), route).toBe(true);
+        expect(refused.body.error as string, route).toContain('--token-file');
+      }
+      expect((await call('experiments', 'GET', 'ws-a', admin)).status).toBe(200);
     });
 
     it('sums waits by reason with p50, p90 and open WIP, and the range item reads unknown after 10 silent min', async () => {

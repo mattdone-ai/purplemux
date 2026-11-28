@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import { authorizeWorkspace } from '@/lib/cli-utils';
+import { authorizeLedgerRead } from '@/lib/cli-utils';
 import { LEDGER_ITEM_TYPES, LedgerRefusal } from '@/lib/ledger';
 import { answerLedgerError, methodNotAllowed, queryValue } from '@/lib/ledger-http';
 import { getLedgerStore } from '@/lib/ledger-store';
@@ -12,7 +12,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
   res.setHeader('Cache-Control', 'no-store');
   if (req.method !== 'GET') return methodNotAllowed(res, 'GET');
   const workspaceId = req.query.workspaceId as string;
-  if (!(await authorizeWorkspace(req, res, workspaceId))) return;
+  if (!(await authorizeLedgerRead(req, res, workspaceId, { hostCredential: 'refuse' }))) return;
   if (!(await getWorkspaceById(workspaceId))) return res.status(404).json({ error: 'Workspace not found', code: 'not-found' });
   try {
     const open = queryValue(req, 'open');

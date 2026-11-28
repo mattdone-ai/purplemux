@@ -412,10 +412,12 @@ const failIfRouteAbsent = (resp, requestPath) => {
   }
 };
 
-const api = async (method, path, data) => {
+const api = async (method, path, data, token) => {
   const opts = {
     method,
-    headers: headersFor(path, { 'Content-Type': 'application/json' }, data, method),
+    headers: token
+      ? { 'X-Pmux-Token': token, 'Content-Type': 'application/json' }
+      : headersFor(path, { 'Content-Type': 'application/json' }, data, method),
   };
   if (data !== undefined) opts.body = JSON.stringify(data);
   const resp = await request(method, path, opts);
@@ -2727,9 +2729,9 @@ const cmdTabBrowser = async (args) => {
 const LEDGER_USAGE = [
   'usage: ledger token issue -w WS --producer NAME [--out FILE]',
   '       ledger emit -w WS --token-file FILE [--json @FILE|@-|JSON]',
-  '       ledger show -w WS [--open] [--type TYPE] [--holder H] [--json]',
-  '       ledger waits -w WS [--since T] [--until T] [--by reason|holder|type|stage] [--type TYPE] [--json]',
-  '       ledger experiment open -w WS --json @FILE | close -w WS EXP-n --verdict keep|revert --evidence TEXT | list -w WS [--json]',
+  '       ledger show -w WS [--open] [--type TYPE] [--holder H] [--json] [--token-file FILE]',
+  '       ledger waits -w WS [--since T] [--until T] [--by reason|holder|type|stage] [--type TYPE] [--json] [--token-file FILE]',
+  '       ledger experiment open -w WS --json @FILE | close -w WS EXP-n --verdict keep|revert --evidence TEXT | list -w WS [--json] [--token-file FILE]',
   '       ledger experiment extend -w WS EXP-n --days N --evidence TEXT',
 ].join('\n');
 // Mirrors src/lib/ledger.ts: the server refuses more, so the CLI never builds a batch it cannot take.
@@ -2778,6 +2780,22 @@ const readLedgerTokenFile = (file) => {
     return die(`--token-file: ${file} is not a token file written by "ledger token issue"`);
   }
   return parsed;
+};
+
+/**
+ * The credential of a ledger read. With `--token-file` the read presents that workspace's ledger token and nothing
+ * else, so a producer reads with its own identity, never the host's CLI credential (ADR-0033 §7, amended).
+ */
+const ledgerReadToken = (rest, wsId) => {
+  const tokenFile = flagValue(rest, '--token-file');
+  if (!tokenFile) {
+    requireEnv();
+    return undefined;
+  }
+  const credential = readLedgerTokenFile(tokenFile);
+  if (credential.workspaceId !== wsId) die(`--token-file reads ${credential.workspaceId}, not ${wsId}`);
+  if (!PORT && !URL_OVERRIDE) fail('server-unreachable', 'PMUX_URL and PMUX_PORT not set and ~/.purplemux/port missing (is the server running?)');
+  return credential.token;
 };
 
 /** A JSON array, a { "events": [...] } batch, one event object, or JSON Lines of events. */
@@ -3422,8 +3440,8 @@ const cmdLedgerShow = async (rest) => {
     const value = flagValue(rest, `--${name}`);
     if (value !== null) qs.set(name, value);
   }
-  requireEnv();
-  const { body } = await api('GET', `${ledgerPath(wsId, 'items')}?${qs}`);
+  const token = ledgerReadToken(rest, wsId);
+  const { body } = await api('GET', `${ledgerPath(wsId, 'items')}?${qs}`, undefined, token);
   if (rest.includes('--json')) return out(body);
   process.stdout.write(`ledger ${wsId}: ${body.items.length} items${body.truncated ? ' (more match; narrow with --open, --type or --holder)' : ''}\n`);
   printTable(['ITEM', 'TYPE', 'STATE', 'WAITING ON', 'FOR', 'HOLDER', 'CLOSED'], body.items.map((item) => [
@@ -3440,8 +3458,8 @@ const cmdLedgerWaits = async (rest) => {
     const value = flagValue(rest, `--${name}`);
     if (value !== null) qs.set(name, value);
   }
-  requireEnv();
-  const { body } = await api('GET', `${ledgerPath(wsId, 'waits')}?${qs}`);
+  const token = ledgerReadToken(rest, wsId);
+  const { body } = await api('GET', `${ledgerPath(wsId, 'waits')}?${qs}`, undefined, token);
   if (rest.includes('--json')) return out(body);
   process.stdout.write(`waits ${wsId} ${new Date(body.since).toISOString()}..${new Date(body.until).toISOString()} by ${body.by}${body.type ? ` type ${body.type}` : ''}\n`);
   const line = (key, row) => [key, ledgerDuration(row.waitedMs), String(row.finished), ledgerDuration(row.p50Ms), ledgerDuration(row.p90Ms),
@@ -3453,8 +3471,8 @@ const cmdLedgerWaits = async (rest) => {
 const cmdLedgerExperiment = async (sub, rest) => {
   const wsId = ledgerWorkspace(rest);
   if (sub === 'list') {
-    requireEnv();
-    const { body } = await api('GET', ledgerPath(wsId, 'experiments'));
+    const token = ledgerReadToken(rest, wsId);
+    const { body } = await api('GET', ledgerPath(wsId, 'experiments'), undefined, token);
     if (rest.includes('--json')) return out(body);
     printTable(['ID', 'STAGE', 'METRIC', 'STARTED', 'VERDICT', 'HYPOTHESIS'], body.experiments.map((e) => [
       e.id, e.stage, e.metric, new Date(e.startedAt).toISOString(),
@@ -3910,13 +3928,16 @@ Commands:
                                            Append work-item events (ADR-0033): one event, an array, a batch or JSON
                                            Lines. Drains ~/.purplemux/ledger-spool/NAME.jsonl first, in order; on a
                                            failure or no answer in 5 s it spools and exits 0. A refused event: exit 2
-  ledger show -w WS [--open] [--type TYPE] [--holder H] [--json]
+  ledger show -w WS [--open] [--type TYPE] [--holder H] [--json] [--token-file FILE]
                                            Work items: state, the reason each waits on and for how long
-  ledger waits -w WS [--since T] [--until T] [--by reason|holder|type|stage] [--type TYPE] [--json]
+  ledger waits -w WS [--since T] [--until T] [--by reason|holder|type|stage] [--type TYPE] [--json] [--token-file FILE]
                                            Summed waits, p50 and p90 of finished waits, and open WIP per group.
-                                           Default: the last 7 days by reason. T is Unix ms or ISO-8601
+                                           Default: the last 7 days by reason. T is Unix ms or ISO-8601.
+                                           --token-file reads with that workspace's ledger token only; the host
+                                           CLI credential (~/.purplemux/cli-token) reads no ledger items or waits
   ledger experiment open -w WS --json @FILE | close -w WS EXP-n --verdict keep|revert --evidence TEXT
-  ledger experiment list -w WS [--json]    Improvement experiments (ADR-HFL-03): one active per stage, two in all
+  ledger experiment list -w WS [--json] [--token-file FILE]
+                                           Improvement experiments (ADR-HFL-03): one active per stage, two in all
   ledger experiment extend -w WS EXP-n --days N --evidence TEXT
                                            Extend an active experiment once: max_days grows by N, at most to 90; a
                                            second extension is refused (exit 3, ledger-experiment-extended)

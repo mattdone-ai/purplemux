@@ -4,6 +4,7 @@ import { getLayout } from '@/lib/layout-store';
 import { collectPanes, getFirstPaneId } from '@/lib/layout-tree';
 import { getWorkspaceById } from '@/lib/workspace-store';
 import { resolveCliScope, type TCliScope } from '@/lib/workspace-token';
+import { resolveLedgerToken } from '@/lib/ledger-token';
 import { getBrowserBridge, type IBrowserBridgeClient } from '@/lib/browser-bridge-client';
 import type { ITab } from '@/types/terminal';
 import { FOREIGN_MUTATION_HINT, TAB_NOT_FOUND_BODY } from '@/lib/cli-error';
@@ -132,6 +133,8 @@ export const authorizeOwnWorkspaceMutation = async (
 
 const READ_METHODS = ['GET', 'HEAD', 'OPTIONS'];
 
+export const READ_OUT_OF_SCOPE = 'Workspace read access is out of scope. Use coordinator notes or local human controls.';
+
 /** Reads keep the read authority of `authorizeWorkspace`; every other method is own-workspace only (ADR-0046). */
 export const authorizeOwnWorkspaceWrite = async (
   req: NextApiRequest,
@@ -158,10 +161,41 @@ export const authorizeWorkspace = async (
     return null;
   }
   if (!(await accessDecision(scope, workspaceId)).ok) {
-    res.status(403).json({ error: 'Workspace read access is out of scope. Use coordinator notes or local human controls.', code: 'forbidden' });
+    res.status(403).json({ error: READ_OUT_OF_SCOPE, code: 'forbidden' });
     return null;
   }
   return scope;
+};
+
+/**
+ * A read of one workspace's ledger (ADR-0033 §7, amended). A ledger token reads its own workspace and no other, so a
+ * producer reads with its own identity. `hostCredential: 'refuse'` keeps the host's global CLI credential out: a shell
+ * with no tab in its environment (an ssh command, a child that dropped the tab's variables) otherwise falls back to it
+ * and reads a workspace that the caller's own tab may not. Every other caller keeps `authorizeWorkspace`'s read scope.
+ */
+export const authorizeLedgerRead = async (
+  req: NextApiRequest,
+  res: NextApiResponse,
+  workspaceId: string,
+  opts: { hostCredential: 'refuse' | 'allow' },
+): Promise<boolean> => {
+  const header = req.headers['x-pmux-token'];
+  const producer = resolveLedgerToken(typeof header === 'string' ? header : undefined);
+  if (producer) {
+    if (producer.workspaceId === workspaceId) return true;
+    res.status(403).json({ error: `This ledger token reads workspace ${producer.workspaceId} only`, code: 'forbidden' });
+    return false;
+  }
+  if (opts.hostCredential === 'refuse' && resolveCliScope(req)?.type === 'admin') {
+    res.status(403).json({
+      error: `${READ_OUT_OF_SCOPE} The host CLI credential reads no workspace's ledger: read it from a tab with read `
+        + 'access, or with that workspace\'s ledger token (--token-file).',
+      code: 'forbidden',
+      rule: 'ledger-read-scoped',
+    });
+    return false;
+  }
+  return (await authorizeWorkspace(req, res, workspaceId)) !== null;
 };
 
 export const authorizeWorkspaceInput = authorizeWorkspaceMutation;

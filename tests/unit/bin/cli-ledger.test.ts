@@ -282,6 +282,43 @@ describe('purplemux ledger — the installed CLI against the real routes', () =>
     expect(wrong.stderr).toContain('--token-file emits for ws-a, not ws-b');
   });
 
+  it('show, waits and experiments read with --token-file alone; the host CLI credential gets the scope refusal', async () => {
+    const now = Date.now();
+    expect((await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], orchA, JSON.stringify([
+      event('t0', now - 20 * MIN, { kind: 'open', wait_reason: null }), event('t1', now - 20 * MIN),
+    ]))).code).toBe(0);
+    const port = orchA.PMUX_PORT;
+    // A shell with no tab in its environment (an ssh command, a timer): only the host's own files.
+    await fs.mkdir(path.join(cliHome, '.purplemux'), { recursive: true });
+    await fs.writeFile(path.join(cliHome, '.purplemux', 'port'), port);
+    await fs.writeFile(path.join(cliHome, '.purplemux', 'cli-token'), (await import('@/lib/cli-token')).getCliToken());
+    const refusal = 'Workspace read access is out of scope. Use coordinator notes or local human controls.';
+    for (const args of [['ledger', 'show', '-w', 'ws-a', '--open', '--json'], ['ledger', 'waits', '-w', 'ws-a', '--json']]) {
+      const host = await cli(args, {});
+      expect(host.code, args[1]).toBe(3);
+      expect(host.stdout, args[1]).toBe('');
+      expect(host.stderr, args[1]).toContain(refusal);
+      const own = await cli([...args, '--token-file', tokenFile], {});
+      expect(own.code, own.stderr).toBe(0);
+      expect(JSON.parse(own.stdout).workspaceId).toBe('ws-a');
+    }
+    const shown = JSON.parse((await cli(['ledger', 'show', '-w', 'ws-a', '--open', '--json', '--token-file', tokenFile], {})).stdout);
+    expect(shown.items.map((item: { itemKey: string }) => item.itemKey)).toEqual(['range:a:0123456789ab']);
+    const waits = JSON.parse((await cli(['ledger', 'waits', '-w', 'ws-a', '--json', '--token-file', tokenFile], {})).stdout);
+    expect(waits.totals.openItems).toBe(1);
+    // The token file wins over a tab's own token too, so the read is the token's and nothing else.
+    expect((await cli(['ledger', 'show', '-w', 'ws-a', '--json', '--token-file', tokenFile], orchA)).code).toBe(0);
+    const wrong = await cli(['ledger', 'show', '-w', 'ws-b', '--token-file', tokenFile], {});
+    expect(wrong.code).toBe(2);
+    expect(wrong.stderr).toContain('--token-file reads ws-a, not ws-b');
+    const experiments = await cli(['ledger', 'experiments', '-w', 'ws-a', '--json', '--token-file', tokenFile], {});
+    expect(experiments.code, experiments.stderr).toBe(0);
+    expect(JSON.parse(experiments.stdout)).toEqual({ workspaceId: 'ws-a', experiments: [] });
+    const missing = await cli(['ledger', 'waits', '-w', 'ws-a', '--token-file', path.join(cliHome, 'absent.json')], {});
+    expect(missing.code).toBe(2);
+    expect(missing.stderr).toContain('--token-file: cannot read');
+  });
+
   it('show, waits and experiments read and write through the routes (AC 9)', async () => {
     const now = Date.now();
     await cli(['ledger', 'emit', '-w', 'ws-a', '--token-file', tokenFile], orchA, JSON.stringify([
